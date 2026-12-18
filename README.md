@@ -1,8 +1,3 @@
-# CoD4 SDK knowledge base
-
-Private. It holds names and code taken from the game and from a debug build, so do not share it
-or make this repository public.
-
 ## Open it on another machine
 
 1. On GitHub, use **Code → Download ZIP** (or `git clone` this repository).
