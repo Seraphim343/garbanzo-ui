@@ -1,0 +1,595 @@
+"use strict";
+(function () {
+  const K = window.KB;
+  const $ = (id) => document.getElementById(id);
+  if (!K) {
+    $("view").textContent = "data.js is missing. Run: python scripts\\build_kb.py";
+    return;
+  }
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const hex = (n, w) => "0x" + n.toString(16).toUpperCase().padStart(w || 0, "0");
+  const STATUS = { V: "verified", P: "probable", H: "hypothesis", U: "unknown" };
+  const F = K.funcs;
+
+  // ---- indexes -----------------------------------------------------------------------------
+  const byPc = new Map(), byCon = new Map(), byName = new Map(), callers = new Map(),
+    conCallers = new Map();
+  F.forEach((f, i) => {
+    if (f.p) byPc.set(f.p, i);
+    if (f.c) byCon.set(f.c, i);
+    for (const n of [f.n, f.cn, ...(f.a || [])]) {
+      if (n && (!byName.has(n) || f.p)) byName.set(n, i);
+    }
+    for (const x of f.k || []) (callers.get(x) || callers.set(x, []).get(x)).push(i);
+    for (const x of f.ck || []) (conCallers.get(x) || conCallers.set(x, []).get(x)).push(i);
+  });
+  const structByName = new Map(K.structs.map((s) => [s.n, s]));
+  const enumByName = new Map(K.enums.map((e) => [e.n, e]));
+
+  // ---- search ------------------------------------------------------------------------------
+  const KINDS = [["all", "All"], ["l", "Library"], ["f", "Functions"], ["s", "Structures"], ["e", "Enums"],
+    ["g", "Globals"], ["t", "Script tables"], ["d", "Docs"], ["x", "Source"]];
+  let kind = "all";
+
+  const items = [];
+  const add = (k, hash, title, sub, text, rank) =>
+    items.push({ k, hash, title, sub, key: title.toLowerCase(), text: text.toLowerCase(), rank });
+  K.docs.forEach((d) => add("d", "d/" + d.n, d.n, (d.x.match(/^# (.*)/m) || [, ""])[1], d.x, 0));
+  F.forEach((f, i) => {
+    const where = f.p ? "PC " + hex(f.p, 6) + (f.q ? " · " + f.q + " match" : "") : "console only";
+    add("f", "f/" + i, f.n, where,
+      [f.p ? hex(f.p, 6) : "", f.c ? hex(f.c, 8) : "", ...(f.a || []), f.cn || "", ...(f.s || [])]
+        .join("\n"), f.p ? (f.q || f.a ? 1 : 2) : 3);
+    items[items.length - 1].lib = f.lib;
+  });
+  K.structs.forEach((s) => add("s", "s/" + s.n, s.n,
+    (s.pz !== undefined ? "PC offsets · " : "console only · ") + hex(s.z) + " bytes",
+    s.m.map((m) => m[0]).join("\n"), s.pz !== undefined ? 1 : 3));
+  K.enums.forEach((e) => add("e", "e/" + e.n, e.n, e.m.length + " values",
+    e.m.map((m) => m[0]).join("\n"), 3));
+  K.globals.forEach((g, i) => add("g", "g/" + i, g.n,
+    g.src + " · " + (g.p ? hex(g.p, 6) : "console " + hex(g.c, 8)),
+    [g.p ? hex(g.p, 6) : hex(g.c, 8), ...(g.a || []), g.t || ""].join("\n"), g.p ? 1 : 3));
+  K.scripts.forEach(([name, p, c, pa, ca]) => {
+    const i = p >= 0 ? p : c;
+    add("t", i >= 0 ? "f/" + i : "t/" + name, name,
+      "script built-in" + (pa ? "" : " · console only"),
+      [i >= 0 ? F[i].n : "", pa ? hex(pa, 6) : "", ca ? hex(ca, 8) : ""].join("\n"), 2);
+  });
+  add("t", "t/", "Script built-ins and field tables", "every row on one page", "netfield method", 1);
+  K.sources.forEach((s) => add("x", "x/" + s.n, s.n, "source file", s.x, 4));
+
+  function search(q) {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const out = [];
+    for (const it of items) {
+      if (kind === "l" ? !it.lib : kind !== "all" && it.k !== kind) continue;
+      if (!words.length) {
+        if (kind !== "all" || it.k === "d") out.push([it.rank, it]);
+        continue;
+      }
+      let score = 0, ok = true;
+      for (const w of words) {
+        if (it.key === w) score += 0;
+        else if (it.key.startsWith(w)) score += 10;
+        else if (it.key.includes(w)) score += 20;
+        else if (it.text.includes(w)) score += 40;
+        else { ok = false; break; }
+      }
+      // a phrase found whole beats words found separately
+      if (words.length > 1 && it.text.includes(words.join(" "))) { ok = true; score = it.k === "f" ? 1 : 3; }
+      if (ok) out.push([score + it.rank, it]);
+    }
+    if (words.length) out.sort((a, b) => a[0] - b[0] || a[1].title.length - b[1].title.length);
+    return out.map((x) => x[1]);
+  }
+
+  // An address or struct+offset goes straight to what holds it.
+  function direct(q) {
+    let m = q.match(/^\s*([A-Za-z_]\w*)\s*\+\s*(0x[0-9a-f]+|\d+)\s*$/i);
+    if (m) {
+      const s = structByName.get(m[1]) || structByName.get(m[1] + "_s") ||
+        structByName.get(m[1] + "_t");
+      if (s) return "s/" + s.n + "/" + Number(m[2]);
+    }
+    m = q.match(/^\s*(?:0x)?([0-9a-f]{6,8})\s*$/i);
+    if (!m) return null;
+    const a = parseInt(m[1], 16);
+    const g = K.globals.findIndex((x) => x.p === a || x.c === a);
+    if (g >= 0) return "g/" + g;
+    const side = a >= 0x82000000 ? "c" : "p";
+    let best = -1;
+    F.forEach((f, i) => {
+      if (f[side] && f[side] <= a && (best < 0 || f[side] > F[best][side])) best = i;
+    });
+    if (best < 0) return null;
+    const f = F[best];
+    const inside = side === "p" || !f.p ? a < f[side] + f.z : a === f.c;
+    return inside ? "f/" + best : null;
+  }
+
+  let shown = [];
+  function renderList() {
+    const q = $("q").value;
+    shown = search(q);
+    const to = direct(q);
+    if (to) {
+      const [type, id, off] = to.split("/");
+      const title = type === "f" ? F[+id].n : type === "g" ? K.globals[+id].n
+        : id + " + " + hex(+off);
+      shown = [{ hash: to, title: "Go to " + title, sub: "press Enter" }, ...shown];
+    }
+    const max = 300;
+    $("count").textContent = shown.length.toLocaleString() + " results" +
+      (shown.length > max ? " (first " + max + ")" : "") +
+      (!q && kind === "all" ? " — documentation" : "");
+    $("results").innerHTML = shown.slice(0, max).map((it) =>
+      '<li><a href="#' + esc(encodeURI(it.hash)) + '" data-h="' + esc(it.hash) + '"><b>' +
+      esc(it.title) + "</b><small>" +
+      esc(it.sub).replace(/0x[0-9A-F]{6,8}/g, "<span class='tk-a'>$&</span>") + "</small></a></li>").join("");
+    mark();
+  }
+  function mark() {
+    const h = decodeURI(location.hash.slice(1));
+    for (const a of $("results").querySelectorAll("a")) a.classList.toggle("sel", a.dataset.h === h);
+  }
+
+  // ---- code loading and linking --------------------------------------------------------------
+  const code = {}, waiting = {};
+  window.KBCODE = (name, body) => { code[name] = body; };
+  function load(name) {
+    if (code[name]) return Promise.resolve(code[name]);
+    return waiting[name] || (waiting[name] = new Promise((done) => {
+      const s = document.createElement("script");
+      s.src = "code/" + name + ".js";
+      s.onload = () => done(code[name] || {});
+      s.onerror = () => done({});
+      document.head.appendChild(s);
+    }));
+  }
+  const fetchCode = (prefix, ea) => load(prefix + (ea >>> 16).toString(16).padStart(4, "0"))
+    .then((c) => c[ea.toString(16)] || "(not exported)");
+
+  // ---- addresses and highlighting ------------------------------------------------------------
+  const globalAt = new Map();
+  K.globals.forEach((g, i) => {
+    for (const a of [g.p, g.c]) if (a && !globalAt.has(a)) globalAt.set(a, i);
+  });
+  const pcStarts = F.filter((f) => f.p).map((f) => f.p).sort((a, b) => a - b);
+  // the PC function whose body holds the address
+  function holding(a) {
+    let lo = 0, hi = pcStarts.length - 1, best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (pcStarts[mid] <= a) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (best < 0) return undefined;
+    const i = byPc.get(pcStarts[best]);
+    return a < F[i].p + F[i].z ? i : undefined;
+  }
+  const HL = window.createHighlighter({
+    address(a, deep) {
+      let i = byPc.has(a) ? byPc.get(a) : byCon.get(a);
+      if (i !== undefined) return "f/" + i;
+      if (globalAt.has(a)) return "g/" + globalAt.get(a);
+      i = deep ? holding(a) : undefined;
+      return i === undefined ? null : "f/" + i;
+    },
+    name(w) {
+      if (byName.has(w)) return { href: "f/" + byName.get(w), cls: "tk-f" };
+      if (structByName.has(w)) return { href: "s/" + w, cls: "tk-t" };
+      return enumByName.has(w) ? { href: "e/" + w, cls: "tk-t" } : null;
+    },
+  });
+  const addr = (a, w) => "<span class='tk-a'>" + hex(a, w) + "</span>";
+  const num = (n) => "<span class='tk-n'>" + n + "</span>";
+
+  // ---- views ---------------------------------------------------------------------------------
+  const link = (i) => '<a href="#f/' + i + '">' + esc(F[i].n) + "</a>";
+  function chips(title, list) {
+    if (!list || !list.length) return "";
+    const body = '<div class="chips mono">' + list.slice(0, 400).map(link).join(" ") + "</div>";
+    return list.length > 30
+      ? "<details><summary>" + title + " (" + list.length + ")</summary>" + body + "</details>"
+      : "<h3>" + title + "</h3>" + body;
+  }
+  const docLink = (n) => '<a href="#d/' + encodeURI(n) + '">' + esc(n) + "</a>";
+  function mentions(f) {
+    const needles = [f.p ? hex(f.p, 6).toLowerCase() : null, f.n.length > 6 ? f.n.toLowerCase() : null,
+      ...(f.a || []).map((a) => a.toLowerCase())].filter(Boolean);
+    const found = K.docs.filter((d) => {
+      const t = d.x.toLowerCase();
+      return needles.some((n) => t.includes(n));
+    });
+    return found.length ? "<h3>Mentioned in</h3><div class='chips'>" +
+      found.map((d) => docLink(d.n)).join(" ") + "</div>" : "";
+  }
+
+  // ---- library: use cases and examples -------------------------------------------------------
+  // `name` in a sentence: links when it is something known
+  const prose = (t) => esc(t).replace(/`([^`]+)`/g, (_, n) =>
+    "<code>" + HL.code(n, "cpp", true) + "</code>");
+  function recipeBlock(n) {
+    const r = K.recipes[n];
+    const uses = r.uses.map((u) => byName.has(u) ? link(byName.get(u)) : esc(u)).join(" ");
+    return "<div class='recipe'><h3>" + esc(r.t) + "</h3><p>" + esc(r.about) + "</p>" +
+      (uses ? "<div class='chips mono'>" + uses + "</div>" : "") +
+      "<pre>" + HL.code(r.code, "cpp", true) + "</pre></div>";
+  }
+  function librarySections(f) {
+    let h = "";
+    if (f.u) h += "<h2>Use cases</h2><table>" + f.u.map(([label, text, doc]) =>
+      "<tr><th>" + esc(label) + "</th><td>" + prose(text) +
+      (doc && K.docs.some((d) => d.n === doc) ? " <small>(" + docLink(doc) + ")</small>" : "") +
+      "</td></tr>").join("") + "</table>";
+    if (f.x) h += "<h2>Call it</h2><pre>" + HL.code(f.x) + "</pre>";
+    else if (f.cw) h += "<h2>Call it</h2><div class='note'>" + prose(f.cw) + "</div>";
+    if (f.r) h += "<h2>Worked examples</h2>" + f.r.map(recipeBlock).join("");
+    if (f.us) h += "<h2>Real usage in the game</h2><div id='sites'>loading…</div>";
+    return h;
+  }
+  function fillSites(f, at) {
+    fetchCode(f.p ? "u" : "w", f.p || f.c).then((u) => {
+      const el = $("sites");
+      if (!el || location.hash !== at || !u.by) return;
+      let h = "";
+      if (u["in"].length) h += "<p>How this function calls labelled ones:</p><pre>" +
+        u["in"].map(([c, s]) => HL.code("// " + F[c].n) + "\n" + HL.code(s)).join("\n") + "</pre>";
+      h += u.by.map(([c, side, lines]) => "<p>From " + link(c) + " <small>(" +
+        (side === "pc" ? "PC, Ghidra" : "console, Hex-Rays") + ")</small></p><pre>" +
+        lines.map((s) => HL.code(s)).join("\n") + "</pre>").join("");
+      el.innerHTML = h;
+    });
+  }
+
+  const howToCall = (f) => f.x ? "call example" : !f.p ? "console only"
+    : /^(EAX|EDX|Plain)/.test(f.cw || "") ? "verified by hand"
+    : /registers/.test(f.cw || "") ? "needs thunk" : "unclear";
+  const libraryGroups = () => {
+    const groups = new Map();
+    F.forEach((f, i) => {
+      if (!f.lib) return;
+      const g = f.lib === 2 ? "Unnamed functions built on labelled ones" : f.g;
+      (groups.get(g) || groups.set(g, []).get(g)).push(i);
+    });
+    return [...groups].sort((a, b) => a[0].startsWith("Unnamed") - b[0].startsWith("Unnamed") ||
+      a[0].startsWith("Other") - b[0].startsWith("Other") || a[0].localeCompare(b[0]));
+  };
+  function viewLibrary() {
+    const all = F.filter((f) => f.lib);
+    let h = "<h1>Function library</h1><p>" +
+      all.filter((f) => f.lib === 1).length.toLocaleString() + " labelled PC functions and " +
+      all.filter((f) => f.lib === 2).length.toLocaleString() + " unnamed ones that call them. " +
+      "Each page has use cases, how to call it and where the game calls it. The search box " +
+      "filters this list while <b>Library</b> is selected.</p>" +
+      "<div class='note'>Names have mixed evidence and nothing has been run in the game. The " +
+      "addresses and types are also in " +
+      "<a href='#x/sdk/functions/library_mp17.hpp'>library_mp17.hpp</a>.</div>" +
+      "<h2>Worked examples</h2><ul>" + K.recipes.map((r, n) =>
+        "<li><a href='#r/" + n + "'>" + esc(r.t) + "</a> — " + esc(r.about) + "</li>").join("") +
+      "</ul><h2>Functions by area</h2>";
+    h += libraryGroups().map(([g, list], n) => "<details data-n='" + n + "'><summary>" + esc(g) +
+      " (" + list.length.toLocaleString() + ")</summary></details>").join("");
+    return h;
+  }
+  function fillLibrary() {
+    const groups = libraryGroups();
+    for (const d of $("view").querySelectorAll("details[data-n]")) {
+      d.addEventListener("toggle", () => {
+        const list = groups[+d.dataset.n][1].slice().sort((a, b) => F[a].n.localeCompare(F[b].n));
+        d.insertAdjacentHTML("beforeend", "<table><tr><th>function</th><th>PC</th>" +
+          "<th>console</th><th>how to call</th><th>game usage</th></tr>" + list.map((i) => {
+            const f = F[i];
+            return "<tr><td class='mono'>" + link(i) + "</td><td class='mono'>" +
+              (f.p ? addr(f.p, 6) : "—") + "</td><td class='mono'>" +
+              (f.c ? addr(f.c, 8) : "—") + "</td><td>" + howToCall(f) + "</td><td>" +
+              (f.us ? num(f.us) : "") + "</td></tr>";
+          }).join("") + "</table>");
+      }, { once: true });
+    }
+  }
+
+  // functions whose prototype names the structure
+  function structUsers(name) {
+    const re = new RegExp("\\b" + name.replace(/[^\w]/g, "") + "\\b");
+    const out = [];
+    F.forEach((f, i) => { if (f.t && re.test(f.t)) out.push(i); });
+    return out.sort((a, b) => !F[a].p - !F[b].p || F[a].n.localeCompare(F[b].n));
+  }
+
+  function viewFunction(i) {
+    const f = F[i];
+    if (!f) return "<p>No such function.</p>";
+    let h = "<h1>" + esc(f.n) + "</h1><div class='facts'>";
+    if (f.p) h += "<span>PC <b class='mono'>" + addr(f.p, 6) + "</b></span>";
+    if (f.c) h += "<span>console <b class='mono'>" + addr(f.c, 8) + "</b></span>";
+    h += "<span>size <b>" + f.z + "</b></span>";
+    if (f.q) h += "<span class='tag " + f.q + "' title='How sure the PC/console pairing is'>" +
+      f.q + " match · " + esc(f.v) + "</span>";
+    h += "</div>";
+    if (f.own) h += "<div class='note'>The SDK's own PC analysis gave it the same name.</div>";
+    if (f.a) h += "<div class='facts'><span>also called <b class='mono'>" +
+      f.a.map(esc).join(", ") + "</b></span></div>";
+    if (f.t) h += "<pre>" + HL.code(f.t) + "</pre>" +
+      (f.p ? "<div class='note'>Prototype from the console build. The PC build can pass " +
+        "arguments differently: go by “Call it” below.</div>" : "");
+    if (f.q === "low") h += "<div class='note'>Weak match: the console name “" + esc(f.cn) +
+      "” may be wrong.</div>";
+    if (f.note) h += "<div class='note'>Checked: " + esc(f.note) + ".</div>";
+    if (!f.p) h += "<div class='note'>No PC counterpart found. It may be inlined there.</div>";
+    h += librarySections(f);
+    h += "<div class='cols'>";
+    if (f.h & 1) h += "<div><h2>PC · Ghidra</h2><pre id='pcCode'>loading…</pre></div>";
+    if (f.h & 4) h += "<div><h2>Console · Hex-Rays</h2><pre id='conCode'>loading…</pre></div>";
+    h += "</div>";
+    if (f.h & 2) h += "<details id='asm'><summary>PC disassembly</summary><pre></pre></details>";
+    h += chips("Called by (PC)", callers.get(i)) + chips("Calls (PC)", f.k);
+    if (!f.p) h += chips("Called by (console)", conCallers.get(i)) + chips("Calls (console)", f.ck);
+    if (f.s && f.s.length) h += "<h3>Strings</h3><pre>" +
+      f.s.map((s) => "<span class='tk-s'>" + esc(JSON.stringify(s)) + "</span>").join("\n") + "</pre>";
+    return h + mentions(f);
+  }
+  function fillFunction(i) {
+    const f = F[i];
+    const at = location.hash;
+    if (f.us) fillSites(f, at);
+    const put = (id) => (text) => {
+      const el = $(id);
+      if (el && location.hash === at) el.innerHTML = HL.code(text);
+    };
+    if (f.h & 1) fetchCode("p", f.p).then(put("pcCode"));
+    if (f.h & 4) fetchCode("c", f.c).then(put("conCode"));
+    if (f.h & 2) $("asm").addEventListener("toggle", () => {
+      fetchCode("a", f.p).then((t) => { $("asm").querySelector("pre").innerHTML = HL.code(t, "asm"); });
+    }, { once: true });
+  }
+
+  const typeCell = (t) => HL.code(t.replace(/\$[0-9A-F]{32}/g, "(unnamed)"));
+  function viewStruct(name, at) {
+    const s = structByName.get(name);
+    if (!s) return "<p>No such structure.</p>";
+    const pc = s.pz !== undefined;
+    let h = "<h1>" + esc(s.n) + "</h1><div class='facts'><span>console size <b>" + hex(s.z) +
+      "</b></span>" + (s.pz ? "<span>PC size <b>" + hex(s.pz) + "</b></span>" : "") + "</div>";
+    h += pc ? "<div class='note'><span class='V'>verified</span>: offset established on the PC · " +
+      "<span class='P'>probable</span>: between two anchors that moved equally · " +
+      "<span class='H'>hypothesis</span>: outside the anchors · " +
+      "<span class='U'>unknown</span>: the layout changed here</div>"
+      : "<div class='note'>Console layout only. Offsets have not been related to the PC.</div>";
+    h += chips("Functions that take it", structUsers(s.n));
+    const cooked = K.recipes.map((r, n) => [r, n]).filter(([r]) =>
+      new RegExp("\\b" + s.n + "\\b").test(r.code));
+    if (cooked.length) h += "<p>Used in the examples: " + cooked.map(([r, n]) =>
+      "<a href='#r/" + n + "'>" + esc(r.t) + "</a>").join(", ") + "</p>";
+    h += "<div class='tools'><input id='mf' placeholder='filter members or offset'>" +
+      (pc ? "<select id='ms'><option value=''>every status</option><option value='V'>verified</option>" +
+        "<option value='VP'>verified + probable</option></select>" : "") + "</div>";
+    h += "<table><thead><tr>" + (pc ? "<th>PC</th>" : "") + "<th>console</th><th>member</th>" +
+      "<th>type</th>" + (pc ? "<th>status</th>" : "") + "</tr></thead><tbody id='rows'></tbody></table>";
+    return h;
+  }
+  function fillStruct(name, at) {
+    const s = structByName.get(name);
+    if (!s) return;
+    const pc = s.pz !== undefined;
+    // the deepest member starting at or before the offset asked for
+    let target = -1, best = -1;
+    if (at !== undefined) {
+      s.m.forEach((m, i) => {
+        const off = pc ? m[3] : m[2];
+        if (off !== null && off <= at && off >= best) { best = off; target = i; }
+      });
+    }
+    const draw = () => {
+      const q = ($("mf").value || "").toLowerCase();
+      const st = pc ? $("ms").value : "";
+      let rows = "";
+      s.m.forEach((m, i) => {
+        const [n, type, con, off, status] = m;
+        if (st && !st.includes(status)) return;
+        if (q && !(n.toLowerCase().includes(q) || type.toLowerCase().includes(q) ||
+          hex(con).toLowerCase() === q || (pc && off !== null && hex(off).toLowerCase() === q))) return;
+        const depth = n.split(".").length - 1;
+        rows += "<tr" + (i === target ? " class='hit' id='hit'" : "") + ">" +
+          (pc ? "<td class='mono'>" + (off === null ? "?" : num(hex(off))) + "</td>" : "") +
+          "<td class='mono'>" + num(hex(con)) + "</td>" +
+          "<td class='mono' style='padding-left:" + (9 + depth * 16) + "px'>" + esc(n) + "</td>" +
+          "<td class='mono'>" + typeCell(type) + "</td>" +
+          (pc ? "<td class='" + status + "'>" + STATUS[status] + "</td>" : "") + "</tr>";
+      });
+      $("rows").innerHTML = rows;
+    };
+    $("mf").addEventListener("input", draw);
+    if (pc) $("ms").addEventListener("change", draw);
+    draw();
+    if ($("hit")) $("hit").scrollIntoView({ block: "center" });
+  }
+
+  function viewEnum(name) {
+    const e = enumByName.get(name);
+    if (!e) return "<p>No such enum.</p>";
+    return "<h1>" + esc(e.n) + "</h1><div class='note'>From the console build.</div>" +
+      "<table><thead><tr><th>value</th><th>name</th></tr></thead><tbody>" +
+      e.m.map(([n, v]) => "<tr><td class='mono'>" + num(v) + "</td><td class='mono'>" + esc(n) +
+        "</td></tr>").join("") + "</tbody></table>";
+  }
+  function viewGlobal(i) {
+    const g = K.globals[i];
+    if (!g) return "<p>No such global.</p>";
+    let h = "<h1>" + esc(g.n) + "</h1><div class='facts'><span>source <b>" + g.src + "</b></span>" +
+      (g.p ? "<span>PC <b class='mono'>" + addr(g.p, 6) + "</b></span>" : "") +
+      (g.c ? "<span>console <b class='mono'>" + addr(g.c, 8) + "</b></span>" : "") + "</div>";
+    if (g.a && g.a.length) h += "<p>Also called <code>" + g.a.map(esc).join(", ") + "</code></p>";
+    if (g.t) h += "<pre>" + HL.code(g.t) + "</pre>";
+    const needle = g.p ? hex(g.p, 6).toLowerCase() : g.n.toLowerCase();
+    const found = K.docs.filter((d) => d.x.toLowerCase().includes(needle));
+    if (found.length) h += "<h3>Mentioned in</h3>" + found.map((d) => docLink(d.n)).join(" ");
+    return h;
+  }
+
+  function viewTables(wanted) {
+    const cell = (i, a, w) => i >= 0 ? link(i) : a ? addr(a, w) : "—";
+    let h = "<h1>Script built-ins</h1><table><thead><tr><th>script name</th><th>PC</th>" +
+      "<th>console</th></tr></thead><tbody>" + K.scripts.map(([n, p, c, pa, ca]) =>
+        "<tr" + (n === wanted ? " class='hit' id='hit'" : "") + "><td class='mono'>" + esc(n) +
+        "</td><td class='mono'>" + cell(p, pa, 6) + "</td><td class='mono'>" + cell(c, ca, 8) +
+        "</td></tr>").join("") + "</tbody></table>";
+    h += "<h2>Field tables in the PC build</h2>" + K.netfields.map((t) =>
+      "<details><summary>" + HL.addresses(t.va) + " — " + t.rows.length + " fields: " +
+      esc(t.rows.slice(0, 4).map((r) => r[0]).join(", ")) + "</summary><table><tr><th>offset</th>" +
+      "<th>field</th></tr>" + t.rows.slice().sort((a, b) => a[1] - b[1]).map(([n, o]) =>
+        "<tr><td class='mono'>" + num(hex(o)) + "</td><td class='mono'>" + esc(n) + "</td></tr>")
+        .join("") + "</table></details>").join("");
+    return h;
+  }
+
+  function markdown(src) {
+    const inline = (t) => {
+      const spans = [];  // code spans are set aside so the other rules leave them alone
+      const rest = t.replace(/`([^`]+)`/g, (_, c) => "\u0001" + (spans.push(c) - 1) + "\u0001");
+      return esc(rest)
+        .replace(/(?<![\w#\/])0x[0-9A-Fa-f]{6,8}\b/g, (a) => HL.addresses(a))
+        .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+          const file = url.split("/").pop();
+          if (K.docs.some((d) => d.n === file)) return '<a href="#d/' + file + '">' + label + "</a>";
+          const source = K.sources.find((s) => s.n.endsWith(file));
+          return source ? '<a href="#x/' + source.n + '">' + label + "</a>" : label;
+        })
+        .replace(/\u0001(\d+)\u0001/g, (_, n) => "<code>" + HL.code(spans[n], "cpp", true) + "</code>");
+    };
+    const lines = src.replace(/\r/g, "").split("\n");
+    let h = "", i = 0;
+    while (i < lines.length) {
+      const l = lines[i];
+      let m;
+      if (l.startsWith("```")) {
+        const lang = /^```(cpp|c|c\+\+)\b/.test(l) ? "cpp" : "plain";
+        const block = [];
+        for (i++; i < lines.length && !lines[i].startsWith("```"); i++) block.push(lines[i]);
+        i++;
+        h += "<pre>" + HL.code(block.join("\n"), lang, true) + "</pre>";
+      } else if ((m = l.match(/^(#{1,4}) (.*)/))) {
+        h += "<h" + m[1].length + ">" + inline(m[2]) + "</h" + m[1].length + ">";
+        i++;
+      } else if (l.startsWith("|")) {
+        const rows = [];
+        for (; i < lines.length && lines[i].startsWith("|"); i++) rows.push(lines[i]);
+        h += "<table>" + rows.filter((r) => !/^\|[\s\-:|]+\|$/.test(r)).map((r, n) =>
+          "<tr>" + r.slice(1, -1).split("|").map((c) =>
+            (n ? "<td>" : "<th>") + inline(c.trim()) + (n ? "</td>" : "</th>")).join("") +
+          "</tr>").join("") + "</table>";
+      } else if (/^\s*([-*]|\d+\.) /.test(l)) {
+        const tag = /^\s*\d/.test(l) ? "ol" : "ul";
+        const list = [];
+        for (; i < lines.length && /^\s*([-*]|\d+\.) |^\s{2,}\S/.test(lines[i]); i++) {
+          const item = lines[i].match(/^\s*(?:[-*]|\d+\.) (.*)/);
+          if (item) list.push(item[1]);
+          else list[list.length - 1] += " " + lines[i].trim();
+        }
+        h += "<" + tag + ">" + list.map((x) => "<li>" + inline(x) + "</li>").join("") +
+          "</" + tag + ">";
+      } else if (!l.trim()) {
+        i++;
+      } else {
+        const para = [];
+        for (; i < lines.length && lines[i].trim() && !/^(#|\||```|\s*[-*] |\s*\d+\. )/.test(lines[i]); i++)
+          para.push(lines[i]);
+        if (!para.length) para.push(lines[i++]);
+        h += "<p>" + inline(para.join(" ")) + "</p>";
+      }
+    }
+    return h;
+  }
+
+  function home() {
+    const pc = F.filter((f) => f.p);
+    const graded = (q) => pc.filter((f) => f.q === q).length.toLocaleString();
+    return "<h1>CoD4 SDK knowledge base</h1><div class='facts'><span>built <b>" + K.generated +
+      "</b></span></div>" +
+      "<p>Everything from the SDK, the PC analysis of <code>iw3mp-17.exe</code> and the console " +
+      "database in one place. Nothing here has been verified in the running game.</p>" +
+      "<table><tr><th>Contents</th><th>Count</th></tr>" +
+      "<tr><td>PC functions</td><td>" + pc.length.toLocaleString() + "</td></tr>" +
+      "<tr><td>… paired with a console function</td><td><span class='checked'>" + graded("checked") +
+      " checked</span> · <span class='high'>" + graded("high") + " high</span> · <span class='medium'>" +
+      graded("medium") + " medium</span> · <span class='low'>" + graded("low") + " low</span></td></tr>" +
+      "<tr><td>Console-only functions</td><td>" + (F.length - pc.length).toLocaleString() + "</td></tr>" +
+      "<tr><td>Structures / with PC offsets</td><td>" + K.structs.length.toLocaleString() + " / " +
+      K.structs.filter((s) => s.pz !== undefined).length + "</td></tr>" +
+      "<tr><td>Enums</td><td>" + K.enums.length.toLocaleString() + "</td></tr>" +
+      "<tr><td>Script built-ins</td><td>" + K.scripts.length + "</td></tr></table>" +
+      "<h2>Try</h2><ul><li><a href='#l'>Function library</a> with worked examples</li>" +
+      "<li><a href='#s/gentity_s'>gentity_s</a>, the server entity</li>" +
+      "<li>Type <code>gentity_s+0x1A0</code> to see which member is at an offset</li>" +
+      "<li>Type a PC address such as <code>0x4C6E50</code> to open the function holding it</li>" +
+      "<li>Type a string from the game, such as <code>entity is not a grenade</code></li></ul>" +
+      "<h2>Documentation</h2><ul>" + K.docs.map((d) => "<li>" + docLink(d.n) + " — " +
+        esc((d.x.match(/^# (.*)/m) || [, ""])[1]) + "</li>").join("") + "</ul>";
+  }
+
+  function route() {
+    const [type, ...rest] = decodeURI(location.hash.slice(1)).split("/");
+    const view = $("view");
+    view.scrollTop = 0;
+    if (type === "f") {
+      view.innerHTML = viewFunction(+rest[0]);
+      if (F[+rest[0]]) fillFunction(+rest[0]);
+    } else if (type === "s") {
+      view.innerHTML = viewStruct(rest[0]);
+      fillStruct(rest[0], rest[1] === undefined ? undefined : +rest[1]);
+    } else if (type === "t") {
+      view.innerHTML = viewTables(rest[0]);
+      if ($("hit")) $("hit").scrollIntoView({ block: "center" });
+    } else if (type === "l") {
+      view.innerHTML = viewLibrary();
+      fillLibrary();
+    } else if (type === "r") {
+      view.innerHTML = K.recipes[+rest[0]] ? recipeBlock(+rest[0]) +
+        "<p><a href='#l'>All examples</a></p>" : "<p>No such example.</p>";
+    } else if (type === "e") view.innerHTML = viewEnum(rest[0]);
+    else if (type === "g") view.innerHTML = viewGlobal(+rest[0]);
+    else if (type === "d") {
+      const d = K.docs.find((x) => x.n === rest.join("/"));
+      view.innerHTML = d ? markdown(d.x) : "<p>No such document.</p>";
+    } else if (type === "x") {
+      const s = K.sources.find((x) => x.n === rest.join("/"));
+      view.innerHTML = s ? "<h1>" + esc(s.n) + "</h1><pre>" + HL.code(s.x, s.n.endsWith(".py") ? "py" : "cpp", true) + "</pre>"
+        : "<p>No such file.</p>";
+    } else view.innerHTML = home();
+    mark();
+  }
+
+  // ---- wiring --------------------------------------------------------------------------------
+  $("kinds").innerHTML = KINDS.map(([k, label]) =>
+    "<button data-k='" + k + "'" + (k === kind ? " class='on'" : "") + ">" + label + "</button>").join("");
+  $("kinds").addEventListener("click", (e) => {
+    if (!e.target.dataset.k) return;
+    kind = e.target.dataset.k;
+    for (const b of $("kinds").children) b.classList.toggle("on", b === e.target);
+    if (kind === "l") location.hash = "l";
+    renderList();
+  });
+  let timer;
+  $("q").addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(renderList, 150);
+  });
+  $("q").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    clearTimeout(timer);
+    renderList();
+    const to = direct($("q").value) || (shown[0] && shown[0].hash);
+    if (to) location.hash = to;
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && !/INPUT|SELECT/.test(document.activeElement.tagName)) {
+      e.preventDefault();
+      $("q").select();
+    }
+  });
+  window.addEventListener("hashchange", route);
+  renderList();
+  route();
+})();
