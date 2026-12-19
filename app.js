@@ -1,11 +1,8 @@
 "use strict";
-(function () {
+// Runs once the chosen game's data is in (see the end of the file).
+function startKnowledgeBase() {
   const K = window.KB;
   const $ = (id) => document.getElementById(id);
-  if (!K) {
-    $("view").textContent = "data.js is missing. Run: python scripts\\build_kb.py";
-    return;
-  }
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const hex = (n, w) => "0x" + n.toString(16).toUpperCase().padStart(w || 0, "0");
@@ -44,8 +41,8 @@
     items[items.length - 1].lib = f.lib;
   });
   K.structs.forEach((s) => add("s", "s/" + s.n, s.n,
-    (s.pz !== undefined ? "PC offsets · " : "console only · ") + hex(s.z) + " bytes",
-    s.m.map((m) => m[0]).join("\n"), s.pz !== undefined ? 1 : 3));
+    (s.w || s.pz !== undefined ? "PC offsets" : "console only") + (s.z ? " · " + hex(s.z) + " bytes" : ""),
+    s.m.map((m) => m[0]).join("\n"), s.w || s.pz !== undefined ? 1 : 3));
   K.enums.forEach((e) => add("e", "e/" + e.n, e.n, e.m.length + " values",
     e.m.map((m) => m[0]).join("\n"), 3));
   K.globals.forEach((g, i) => add("g", "g/" + i, g.n,
@@ -57,7 +54,7 @@
       "script built-in" + (pa ? "" : " · console only"),
       [i >= 0 ? F[i].n : "", pa ? hex(pa, 6) : "", ca ? hex(ca, 8) : ""].join("\n"), 2);
   });
-  add("t", "t/", "Script built-ins and field tables", "every row on one page", "netfield method", 1);
+  if (K.scripts.length) add("t", "t/", "Script built-ins and field tables", "every row on one page", "netfield method", 1);
   K.sources.forEach((s) => add("x", "x/" + s.n, s.n, "source file", s.x, 4));
 
   function search(q) {
@@ -304,8 +301,8 @@
     let h = "<h1>" + esc(f.n) + "</h1><div class='facts'>";
     if (f.p) h += "<span>PC <b class='mono'>" + addr(f.p, 6) + "</b></span>";
     if (f.c) h += "<span>console <b class='mono'>" + addr(f.c, 8) + "</b></span>";
-    h += "<span>size <b>" + f.z + "</b></span>";
-    if (f.q) h += "<span class='tag " + f.q + "' title='How sure the PC/console pairing is'>" +
+    if (f.z) h += "<span>size <b>" + f.z + "</b></span>";
+    if (f.q) h += "<span class='tag " + f.q + "' title='" + esc(K.match || "How sure the PC/console pairing is") + "'>" +
       f.q + " match · " + esc(f.v) + "</span>";
     h += "</div>";
     if (f.own) h += "<div class='note'>The SDK's own PC analysis gave it the same name.</div>";
@@ -349,6 +346,7 @@
   function viewStruct(name, at) {
     const s = structByName.get(name);
     if (!s) return "<p>No such structure.</p>";
+    if (s.w) return viewLayout(s, at);
     const pc = s.pz !== undefined;
     let h = "<h1>" + esc(s.n) + "</h1><div class='facts'><span>console size <b>" + hex(s.z) +
       "</b></span>" + (s.pz ? "<span>PC size <b>" + hex(s.pz) + "</b></span>" : "") + "</div>";
@@ -371,7 +369,7 @@
   }
   function fillStruct(name, at) {
     const s = structByName.get(name);
-    if (!s) return;
+    if (!s || s.w) return;
     const pc = s.pz !== undefined;
     // the deepest member starting at or before the offset asked for
     let target = -1, best = -1;
@@ -404,6 +402,18 @@
     if (pc) $("ms").addEventListener("change", draw);
     draw();
     if ($("hit")) $("hit").scrollIntoView({ block: "center" });
+  }
+
+  // a layout known only in part: offsets on the PC, each with how it is known
+  const KNOWN = { L: ["V", "in game"], C: ["P", "from code"], M: ["H", "matched"] };
+  function viewLayout(s) {
+    return "<h1>" + esc(s.n) + "</h1>" + (s.z ? "<div class='facts'><span>size <b>" + hex(s.z) + "</b></span></div>" : "") +
+      "<div class='note'>Only the members found so far.</div><table><thead><tr><th>offset</th><th>member</th>" +
+      "<th>note</th><th>known</th></tr></thead><tbody>" + s.m.map(([n, note, off, grade]) => {
+        const [cls, text] = KNOWN[grade] || ["U", "?"];
+        return "<tr><td class='mono'>" + num(hex(off)) + "</td><td class='mono'>" + esc(n) + "</td><td>" +
+          esc(note) + "</td><td class='" + cls + "'>" + text + "</td></tr>";
+      }).join("") + "</tbody></table>";
   }
 
   function viewEnum(name) {
@@ -504,6 +514,12 @@
   }
 
   function home() {
+    if (K.about) return "<h1>" + esc(K.title) + "</h1><div class='facts'><span>built <b>" + K.generated +
+      "</b></span></div><p>" + esc(K.about) + "</p><table><tr><th>Contents</th><th>Count</th></tr>" +
+      [["Functions", F.length], ["Structures", K.structs.length], ["Globals", K.globals.length]]
+        .map(([n, c]) => "<tr><td>" + n + "</td><td>" + c.toLocaleString() + "</td></tr>").join("") +
+      "</table><h2>Documentation</h2><ul>" + K.docs.map((d) => "<li>" + docLink(d.n) + " — " +
+        esc((d.x.match(/^# (.*)/m) || [, ""])[1]) + "</li>").join("") + "</ul>";
     const pc = F.filter((f) => f.p);
     const graded = (q) => pc.filter((f) => f.q === q).length.toLocaleString();
     return "<h1>CoD4 SDK knowledge base</h1><div class='facts'><span>built <b>" + K.generated +
@@ -562,7 +578,9 @@
   }
 
   // ---- wiring --------------------------------------------------------------------------------
-  $("kinds").innerHTML = KINDS.map(([k, label]) =>
+  const has = (k) => k === "all" || (k === "l" ? items.some((it) => it.lib) :
+    k === "t" ? K.scripts.length > 0 : items.some((it) => it.k === k));
+  $("kinds").innerHTML = KINDS.filter(([k]) => has(k)).map(([k, label]) =>
     "<button data-k='" + k + "'" + (k === kind ? " class='on'" : "") + ">" + label + "</button>").join("");
   $("kinds").addEventListener("click", (e) => {
     if (!e.target.dataset.k) return;
@@ -592,4 +610,26 @@
   window.addEventListener("hashchange", route);
   renderList();
   route();
+}
+
+// The games the knowledge base covers are listed in games.js. The one shown is ?game=<id>, or
+// the one last picked. Changing it reloads the page with that game's data alone.
+(function () {
+  const games = window.KB_GAMES || [{ id: "cod4", name: "Call of Duty 4", data: "data.js" }];
+  const remembered = () => { try { return localStorage.getItem("kb-game"); } catch (e) { return null; } };
+  const wanted = new URLSearchParams(location.search).get("game") || remembered();
+  const game = games.find((g) => g.id === wanted) || games[0];
+  const pick = document.getElementById("game");
+  for (const g of games) pick.add(new Option(g.name, g.id, false, g === game));
+  pick.addEventListener("change", () => {
+    try { localStorage.setItem("kb-game", pick.value); } catch (e) { /* private windows */ }
+    location.href = location.pathname + "?game=" + encodeURIComponent(pick.value);
+  });
+  const data = document.createElement("script");
+  data.src = game.data;
+  data.onload = startKnowledgeBase;
+  data.onerror = () => {
+    document.getElementById("view").textContent = game.data + " is missing. Run: python scripts\\build_kb.py";
+  };
+  document.head.appendChild(data);
 })();

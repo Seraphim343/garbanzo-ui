@@ -1,3 +1,5 @@
+The game is picked from the selector in the header; `games.js` lists them.
+
 ## Open it on another machine
 
 1. On GitHub, use **Code → Download ZIP** (or `git clone` this repository).
