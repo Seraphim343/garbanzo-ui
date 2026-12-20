@@ -102,7 +102,8 @@ function startKnowledgeBase() {
     });
     if (best < 0) return null;
     const f = F[best];
-    const inside = side === "p" || !f.p ? a < f[side] + f.z : a === f.c;
+    // a function whose size is not known is found by its start only
+    const inside = side === "p" || !f.p ? a < f[side] + (f.z || 1) : a === f.c;
     return inside ? "f/" + best : null;
   }
 
@@ -255,17 +256,17 @@ function startKnowledgeBase() {
   };
   function viewLibrary() {
     const all = F.filter((f) => f.lib);
-    let h = "<h1>Function library</h1><p>" +
+    let h = "<h1>Function library</h1><p>" + (K.libraryNote ? esc(K.libraryNote) + "</p>" :
       all.filter((f) => f.lib === 1).length.toLocaleString() + " labelled PC functions and " +
       all.filter((f) => f.lib === 2).length.toLocaleString() + " unnamed ones that call them. " +
       "Each page has use cases, how to call it and where the game calls it. The search box " +
       "filters this list while <b>Library</b> is selected.</p>" +
       "<div class='note'>Names have mixed evidence and nothing has been run in the game. The " +
       "addresses and types are also in " +
-      "<a href='#x/sdk/functions/library_mp17.hpp'>library_mp17.hpp</a>.</div>" +
-      "<h2>Worked examples</h2><ul>" + K.recipes.map((r, n) =>
-        "<li><a href='#r/" + n + "'>" + esc(r.t) + "</a> — " + esc(r.about) + "</li>").join("") +
-      "</ul><h2>Functions by area</h2>";
+      "<a href='#x/sdk/functions/library_mp17.hpp'>library_mp17.hpp</a>.</div>") +
+      (K.recipes.length ? "<h2>Worked examples</h2><ul>" + K.recipes.map((r, n) =>
+        "<li><a href='#r/" + n + "'>" + esc(r.t) + "</a> — " + esc(r.about) + "</li>").join("") + "</ul>" : "") +
+      "<h2>Functions by area</h2>";
     h += libraryGroups().map(([g, list], n) => "<details data-n='" + n + "'><summary>" + esc(g) +
       " (" + list.length.toLocaleString() + ")</summary></details>").join("");
     return h;
@@ -405,7 +406,7 @@ function startKnowledgeBase() {
   }
 
   // a layout known only in part: offsets on the PC, each with how it is known
-  const KNOWN = { L: ["V", "in game"], C: ["P", "from code"], M: ["H", "matched"] };
+  const KNOWN = { L: ["V", "in game"], C: ["P", "from code"], M: ["H", "matched"], T: ["V", "field table"] };
   function viewLayout(s) {
     return "<h1>" + esc(s.n) + "</h1>" + (s.z ? "<div class='facts'><span>size <b>" + hex(s.z) + "</b></span></div>" : "") +
       "<div class='note'>Only the members found so far.</div><table><thead><tr><th>offset</th><th>member</th>" +
@@ -516,7 +517,8 @@ function startKnowledgeBase() {
   function home() {
     if (K.about) return "<h1>" + esc(K.title) + "</h1><div class='facts'><span>built <b>" + K.generated +
       "</b></span></div><p>" + esc(K.about) + "</p><table><tr><th>Contents</th><th>Count</th></tr>" +
-      [["Functions", F.length], ["Structures", K.structs.length], ["Globals", K.globals.length]]
+      [["Functions", F.length], ["… in the library", F.filter((f) => f.lib).length],
+        ["Structures", K.structs.length], ["Globals", K.globals.length], ["Script built-ins", K.scripts.length]]
         .map(([n, c]) => "<tr><td>" + n + "</td><td>" + c.toLocaleString() + "</td></tr>").join("") +
       "</table><h2>Documentation</h2><ul>" + K.docs.map((d) => "<li>" + docLink(d.n) + " — " +
         esc((d.x.match(/^# (.*)/m) || [, ""])[1]) + "</li>").join("") + "</ul>";
