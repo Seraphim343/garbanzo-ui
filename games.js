@@ -1,1 +1,1 @@
-window.KB_GAMES=[{"id": "cod4", "name": "Call of Duty 4", "order": 1, "data": "data.js"}, {"id": "waw", "name": "World at War", "order": 2, "data": "games/waw/data.js"}];
+window.KB_GAMES=[{"id": "cod4", "name": "Call of Duty 4", "order": 1, "data": "data.js"}, {"id": "waw", "name": "World at War \u00b7 multiplayer", "order": 2, "data": "games/waw/data.js"}, {"id": "waw_sp", "name": "World at War \u00b7 single player", "order": 3, "data": "games/waw_sp/data.js"}];

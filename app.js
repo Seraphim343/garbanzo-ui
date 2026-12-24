@@ -140,7 +140,7 @@ function startKnowledgeBase() {
     if (code[name]) return Promise.resolve(code[name]);
     return waiting[name] || (waiting[name] = new Promise((done) => {
       const s = document.createElement("script");
-      s.src = "code/" + name + ".js";
+      s.src = (K.codeDir || "code/") + name + ".js";
       s.onload = () => done(code[name] || {});
       s.onerror = () => done({});
       document.head.appendChild(s);
