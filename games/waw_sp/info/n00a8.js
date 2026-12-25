@@ -1,0 +1,1 @@
+KBCODE("n00a8",{"a82a45":{"ret":"Nothing (`void`).","sig":"void FUN_00a82a45(void)","how":"All arguments are on the stack.","seen":"No direct call seen: reached through a pointer or table, or not used."}});

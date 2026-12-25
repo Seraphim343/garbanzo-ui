@@ -88,3 +88,7 @@ details summary { cursor: pointer; color: var(--dim); }
 .recipe { margin-bottom: 14px; }
 .recipe p { margin: 2px 0 6px; }
 details { margin: 4px 0; }
+
+/* the overlay's own use of a function: shut until asked for */
+details.spoiler { margin: 1em 0; border: 1px dashed #888; border-radius: 6px; padding: 6px 10px; }
+details.spoiler > summary { cursor: pointer; font-weight: 600; }

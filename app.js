@@ -25,7 +25,8 @@ function startKnowledgeBase() {
   const enumByName = new Map(K.enums.map((e) => [e.n, e]));
 
   // ---- search ------------------------------------------------------------------------------
-  const KINDS = [["all", "All"], ["l", "Library"], ["f", "Functions"], ["s", "Structures"], ["e", "Enums"],
+  const unnamed = (n) => /^(thunk_)?FUN_|^sub_|^SUB_/.test(n);
+  const KINDS = [["all", "All"], ["l", "Library"], ["f", "Functions"], ["u", "Unnamed"], ["s", "Structures"], ["e", "Enums"],
     ["g", "Globals"], ["t", "Script tables"], ["d", "Docs"], ["x", "Source"]];
   let kind = "all";
 
@@ -35,7 +36,7 @@ function startKnowledgeBase() {
   K.docs.forEach((d) => add("d", "d/" + d.n, d.n, (d.x.match(/^# (.*)/m) || [, ""])[1], d.x, 0));
   F.forEach((f, i) => {
     const where = f.p ? "PC " + hex(f.p, 6) + (f.q ? " · " + f.q + " match" : "") : "console only";
-    add("f", "f/" + i, f.n, where,
+    add(unnamed(f.n) ? "u" : "f", "f/" + i, f.n, where,
       [f.p ? hex(f.p, 6) : "", f.c ? hex(f.c, 8) : "", ...(f.a || []), f.cn || "", ...(f.s || [])]
         .join("\n"), f.p ? (f.q || f.a ? 1 : 2) : 3);
     items[items.length - 1].lib = f.lib;
@@ -136,11 +137,11 @@ function startKnowledgeBase() {
   // ---- code loading and linking --------------------------------------------------------------
   const code = {}, waiting = {};
   window.KBCODE = (name, body) => { code[name] = body; };
-  function load(name) {
+  function load(name, dir) {
     if (code[name]) return Promise.resolve(code[name]);
     return waiting[name] || (waiting[name] = new Promise((done) => {
       const s = document.createElement("script");
-      s.src = (K.codeDir || "code/") + name + ".js";
+      s.src = (dir || K.codeDir || "code/") + name + ".js";
       s.onload = () => done(code[name] || {});
       s.onerror = () => done({});
       document.head.appendChild(s);
@@ -223,9 +224,51 @@ function startKnowledgeBase() {
       "</td></tr>").join("") + "</table>";
     if (f.x) h += "<h2>Call it</h2><pre>" + HL.code(f.x) + "</pre>";
     else if (f.cw) h += "<h2>Call it</h2><div class='note'>" + prose(f.cw) + "</div>";
+    if (f.d) h += "<div id='info'>loading…</div>";
+    if (f.m) h += "<h2>Usage in the SDK</h2><div id='sdkUse'>loading…</div>";
+    if (f.o) h += "<details class='spoiler'><summary>Overlay usage — spoiler, click to show</summary>" +
+      "<div id='ovUse'>loading…</div></details>";
     if (f.r) h += "<h2>Worked examples</h2>" + f.r.map(recipeBlock).join("");
     if (f.us) h += "<h2>Real usage in the game</h2><div id='sites'>loading…</div>";
     return h;
+  }
+  // what static analysis says of the function, then where this project's own source uses it
+  function fillInfo(f, at) {
+    const part = (f.p >>> 16).toString(16).padStart(4, "0"), key = f.p.toString(16);
+    const here = (id) => location.hash === at ? $(id) : null;
+    if (f.d) load("n" + part, K.infoDir).then((c) => {
+      const el = here("info"), d = c[key];
+      if (!el) return;
+      if (!d) { el.textContent = ""; return; }
+      let h = "<h2>How it behaves</h2><table>";
+      const row = (label, html) => { if (html) h += "<tr><th>" + label + "</th><td>" + html + "</td></tr>"; };
+      row("Signature", d.sig && "<code>" + HL.code(d.sig) + "</code>");
+      row("Returns", d.ret && prose(d.ret));
+      row("Calling", d.how && prose(d.how));
+      row("Callers", d.seen && esc(d.seen));
+      row("Writes globals", d.writes && HL.addresses(esc(d.writes)));
+      row("Reads globals", d.reads && HL.addresses(esc(d.reads)));
+      h += "</table>";
+      if (d.args) h += "<h3>Arguments</h3><table><tr><th>as declared</th><th>fixed values callers pass</th></tr>" +
+        d.args.map(([a, v]) => "<tr><td class='mono'>" + HL.code(a) + "</td><td class='mono'>" +
+          (v ? HL.code(v) : "—") + "</td></tr>").join("") + "</table>";
+      if (d.thunk) h += "<h3>Call skeleton</h3><div class='note'>This takes values in registers. " +
+        "The skeleton compiles as x86 C++; it has never been run and what each register means is not checked.</div>" +
+        "<pre>" + HL.code(d.thunk) + "</pre>";
+      h += "<div class='note'>Worked out from the decompiled code, not seen running. Names like " +
+        "<code>param_1</code> are the decompiler's.</div>";
+      el.innerHTML = h;
+    });
+    const excerpts = (list) => list.map(([where, text]) =>
+      "<p class='mono'>" + esc(where) + "</p><pre>" + HL.code(text) + "</pre>").join("");
+    if (f.m) load("s" + part, K.infoDir).then((c) => {
+      const el = here("sdkUse");
+      if (el) el.innerHTML = c[key] ? excerpts(c[key]) : "";
+    });
+    if (f.o) load("o" + part, K.overlayDir).then((c) => {
+      const el = here("ovUse");
+      if (el) el.innerHTML = c[key] ? excerpts(c[key]) : "<p>Not included in this copy.</p>";
+    });
   }
   function fillSites(f, at) {
     fetchCode(f.p ? "u" : "w", f.p || f.c).then((u) => {
@@ -247,15 +290,16 @@ function startKnowledgeBase() {
   const libraryGroups = () => {
     const groups = new Map();
     F.forEach((f, i) => {
-      if (!f.lib) return;
-      const g = f.lib === 2 ? "Unnamed functions built on labelled ones" : f.g;
+      const anonymous = unnamed(f.n);
+      if (!f.lib && !anonymous) return;
+      const g = !anonymous ? f.g : f.lib === 2 ? "Unnamed — built on labelled functions" : "Unnamed — everything else";
       (groups.get(g) || groups.set(g, []).get(g)).push(i);
     });
     return [...groups].sort((a, b) => a[0].startsWith("Unnamed") - b[0].startsWith("Unnamed") ||
       a[0].startsWith("Other") - b[0].startsWith("Other") || a[0].localeCompare(b[0]));
   };
   function viewLibrary() {
-    const all = F.filter((f) => f.lib);
+    const all = F.filter((f) => f.lib && !unnamed(f.n));
     let h = "<h1>Function library</h1><p>" + (K.libraryNote ? esc(K.libraryNote) + "</p>" :
       all.filter((f) => f.lib === 1).length.toLocaleString() + " labelled PC functions and " +
       all.filter((f) => f.lib === 2).length.toLocaleString() + " unnamed ones that call them. " +
@@ -303,6 +347,7 @@ function startKnowledgeBase() {
     if (f.p) h += "<span>PC <b class='mono'>" + addr(f.p, 6) + "</b></span>";
     if (f.c) h += "<span>console <b class='mono'>" + addr(f.c, 8) + "</b></span>";
     if (f.z) h += "<span>size <b>" + f.z + "</b></span>";
+    if (f.tc) h += "<div class='note'>The prototype below is CoD4's console one for the function this was matched to.</div>";
     if (f.q) h += "<span class='tag " + f.q + "' title='" + esc(K.match || "How sure the PC/console pairing is") + "'>" +
       f.q + " match · " + esc(f.v) + "</span>";
     h += "</div>";
@@ -310,7 +355,7 @@ function startKnowledgeBase() {
     if (f.a) h += "<div class='facts'><span>also called <b class='mono'>" +
       f.a.map(esc).join(", ") + "</b></span></div>";
     if (f.t) h += "<pre>" + HL.code(f.t) + "</pre>" +
-      (f.p ? "<div class='note'>Prototype from the console build. The PC build can pass " +
+      (f.p && !f.tc ? "<div class='note'>Prototype from the console build. The PC build can pass " +
         "arguments differently: go by “Call it” below.</div>" : "");
     if (f.q === "low") h += "<div class='note'>Weak match: the console name “" + esc(f.cn) +
       "” may be wrong.</div>";
@@ -332,6 +377,7 @@ function startKnowledgeBase() {
     const f = F[i];
     const at = location.hash;
     if (f.us) fillSites(f, at);
+    if (f.p) fillInfo(f, at);
     const put = (id) => (text) => {
       const el = $(id);
       if (el && location.hash === at) el.innerHTML = HL.code(text);

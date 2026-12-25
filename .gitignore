@@ -1,2 +1,4 @@
 # World at War's code listings are game code: kept on this PC only
 games/*/code/
+# the overlay's own source, from the private repository: kept on this PC
+overlay/
