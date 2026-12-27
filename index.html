@@ -1,28 +1,62 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>SDK knowledge base</title>
 <link rel="stylesheet" href="style.css">
+<script src="ui.js"></script>
 </head>
 <body>
-<header>
-  <a class="brand" href="#">SDK</a>
+<button type="button" id="skip" class="skip">Skip to content</button>
+<header class="topbar">
+  <button type="button" class="icon-btn" id="toggle-sidebar" aria-controls="sidebar" title="Toggle navigation (Ctrl+B)" aria-label="Toggle navigation"></button>
+  <a class="brand" href="#"><span class="brand-mark" aria-hidden="true">&lt;/&gt;</span><span class="brand-name">SDK</span></a>
   <select id="game" title="Which game" aria-label="Game"></select>
-  <input id="q" type="search" autocomplete="off" spellcheck="false"
-         placeholder="Name, address, string, or struct+offset (gentity_s+0x19C)   —   press /">
+  <div class="search" role="search">
+    <input id="q" type="search" autocomplete="off" spellcheck="false" aria-label="Search"
+           aria-controls="results" placeholder="Name, address, string, or struct+offset (gentity_s+0x19C)   —   press /">
+    <button type="button" id="q-clear" class="icon-btn" title="Clear search" aria-label="Clear search" hidden></button>
+  </div>
+  <button type="button" class="palette-btn" id="open-palette" title="Command palette (Ctrl+K)"><span>Commands</span><kbd>Ctrl K</kbd></button>
+  <button type="button" class="icon-btn" id="toggle-theme"></button>
+  <button type="button" class="icon-btn" id="toggle-inspector" aria-controls="inspector" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector"></button>
 </header>
-<nav id="kinds"></nav>
-<main>
-  <aside>
-    <div id="count"></div>
-    <ul id="results"></ul>
+<main class="shell">
+  <aside id="sidebar" aria-label="Navigation">
+    <nav id="kinds" aria-label="Filter by kind"></nav>
+    <div id="count" role="status"></div>
+    <div id="nav-scroll">
+      <ul id="results"></ul>
+      <div id="tree"></div>
+    </div>
   </aside>
-  <article id="view"></article>
+  <div class="resizer" id="resize-sidebar" role="separator" aria-orientation="vertical" aria-label="Resize navigation" tabindex="0"></div>
+  <section class="workspace">
+    <nav id="crumbs" aria-label="Breadcrumb"></nav>
+    <article id="view" tabindex="-1"></article>
+  </section>
+  <div class="resizer" id="resize-inspector" role="separator" aria-orientation="vertical" aria-label="Resize inspector" tabindex="0"></div>
+  <aside id="inspector" aria-label="Inspector"></aside>
+  <div id="scrim"></div>
 </main>
+<footer class="statusbar">
+  <span id="st-game"></span>
+  <span id="st-page"></span>
+  <span id="st-msg" role="status"></span>
+  <span id="st-data"></span>
+</footer>
+<div id="palette" hidden>
+  <div class="palette-box" role="dialog" aria-modal="true" aria-label="Command palette">
+    <input id="palette-q" type="text" autocomplete="off" spellcheck="false" role="combobox"
+           aria-expanded="true" aria-controls="palette-list" placeholder="Type a command, function name or address">
+    <ul id="palette-list" role="listbox"></ul>
+  </div>
+</div>
 <script src="games.js"></script>
 <script src="highlight.js"></script>
+<script src="overlay.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
