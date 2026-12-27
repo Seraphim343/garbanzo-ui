@@ -8,6 +8,9 @@ function startKnowledgeBase() {
   const hex = (n, w) => "0x" + n.toString(16).toUpperCase().padStart(w || 0, "0");
   const STATUS = { V: "verified", P: "probable", H: "hypothesis", U: "unknown" };
   const F = K.funcs;
+  const UI = window.UI;
+  const picked = $("game").selectedOptions[0];
+  const gameId = $("game").value, gameName = picked ? picked.text : gameId;
 
   // ---- indexes -----------------------------------------------------------------------------
   const byPc = new Map(), byCon = new Map(), byName = new Map(), callers = new Map(),
@@ -58,13 +61,13 @@ function startKnowledgeBase() {
   if (K.scripts.length) add("t", "t/", "Script built-ins and field tables", "every row on one page", "netfield method", 1);
   K.sources.forEach((s) => add("x", "x/" + s.n, s.n, "source file", s.x, 4));
 
-  function search(q) {
+  function search(q, only = kind) {
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     const out = [];
     for (const it of items) {
-      if (kind === "l" ? !it.lib : kind !== "all" && it.k !== kind) continue;
+      if (only === "l" ? !it.lib : only !== "all" && it.k !== only) continue;
       if (!words.length) {
-        if (kind !== "all" || it.k === "d") out.push([it.rank, it]);
+        if (only !== "all" || it.k === "d") out.push([it.rank, it]);
         continue;
       }
       let score = 0, ok = true;
@@ -108,30 +111,105 @@ function startKnowledgeBase() {
     return inside ? "f/" + best : null;
   }
 
-  let shown = [];
+  const titleOf = (to) => {
+    const [type, id, off] = to.split("/");
+    return type === "f" ? F[+id].n : type === "g" ? K.globals[+id].n : id + " + " + hex(+off);
+  };
+  // the text with the searched words marked
+  function marked(text, words) {
+    const low = text.toLowerCase(), ranges = [];
+    for (const w of words) {
+      for (let at = low.indexOf(w); at >= 0; at = low.indexOf(w, at + w.length)) ranges.push([at, at + w.length]);
+    }
+    ranges.sort((a, b) => a[0] - b[0]);
+    let out = "", done = 0;
+    for (const [from, to] of ranges) {
+      if (to <= done) continue;
+      const start = Math.max(from, done);
+      out += esc(text.slice(done, start)) + "<mark>" + esc(text.slice(start, to)) + "</mark>";
+      done = to;
+    }
+    return out + esc(text.slice(done));
+  }
+  const subtitle = (text, words) => text.split(/(0x[0-9A-F]{6,8})/).map((part, n) =>
+    n % 2 ? "<span class='tk-a'>" + marked(part, words) + "</span>" : marked(part, words)).join("");
+
+  let shown = [], cursor = -1;
   function renderList() {
     const q = $("q").value;
     shown = search(q);
     const to = direct(q);
-    if (to) {
-      const [type, id, off] = to.split("/");
-      const title = type === "f" ? F[+id].n : type === "g" ? K.globals[+id].n
-        : id + " + " + hex(+off);
-      shown = [{ hash: to, title: "Go to " + title, sub: "press Enter" }, ...shown];
-    }
+    if (to) shown = [{ hash: to, title: "Go to " + titleOf(to), sub: "press Enter" }, ...shown];
     const max = 300;
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    cursor = -1;
+    $("q-clear").hidden = !q;
     $("count").textContent = shown.length.toLocaleString() + " results" +
       (shown.length > max ? " (first " + max + ")" : "") +
       (!q && kind === "all" ? " — documentation" : "");
     $("results").innerHTML = shown.slice(0, max).map((it) =>
       '<li><a href="#' + esc(encodeURI(it.hash)) + '" data-h="' + esc(it.hash) + '"><b>' +
-      esc(it.title) + "</b><small>" +
-      esc(it.sub).replace(/0x[0-9A-F]{6,8}/g, "<span class='tk-a'>$&</span>") + "</small></a></li>").join("");
+      marked(it.title, words) + "</b><small>" + subtitle(it.sub, words) + "</small></a></li>").join("") ||
+      "<li class='empty'>Nothing matches" + (q ? " “" + esc(q) + "”" : "") +
+      (kind === "all" ? "." : " in this filter. Choose <b>All</b> to search everything.") + "</li>";
+    $("nav-scroll").scrollTop = 0;
+    renderTree(q);
     mark();
   }
   function mark() {
     const h = decodeURI(location.hash.slice(1));
-    for (const a of $("results").querySelectorAll("a")) a.classList.toggle("sel", a.dataset.h === h);
+    for (const a of $("sidebar").querySelectorAll("a[data-h]")) {
+      const on = a.dataset.h === h;
+      a.classList.toggle("sel", on);
+      if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    }
+  }
+  function move(step) {
+    const links = $("results").querySelectorAll("a");
+    if (!links.length) return;
+    cursor = Math.max(0, Math.min(links.length - 1, cursor + step));
+    links.forEach((a, n) => a.classList.toggle("cur", n === cursor));
+    links[cursor].scrollIntoView({ block: "nearest" });
+  }
+
+  // The library's areas as collapsible groups. A group's rows are made when it is first opened.
+  let groupsMemo, treeKind;
+  const groupsOnce = () => groupsMemo || (groupsMemo = libraryGroups());
+  function renderTree(q) {
+    const tree = $("tree");
+    const wanted = !q && (kind === "all" || kind === "l" || kind === "u");
+    tree.hidden = !wanted;
+    // above the long flat list when browsing functions, below the documents otherwise
+    tree.style.order = kind === "all" ? "" : "-1";
+    if (!wanted || treeKind === kind) return;
+    treeKind = kind;
+    const groups = groupsOnce().filter(([g]) => kind !== "u" || g.startsWith("Unnamed"));
+    tree.innerHTML = groups.length ? "<h2>Categories</h2>" : "";
+    const open = UI.pref.get("groups", {});
+    for (const [name, list] of groups) {
+      const d = document.createElement("details");
+      d.innerHTML = "<summary>" + esc(name) + "<span>" + list.length.toLocaleString() + "</span></summary>";
+      let at = 0, sorted;
+      const more = () => {
+        sorted = sorted || list.slice().sort((a, b) => F[a].n.localeCompare(F[b].n));
+        const button = d.querySelector(".more");
+        if (button) button.remove();
+        d.insertAdjacentHTML("beforeend", sorted.slice(at, at + 150).map((i) =>
+          '<a href="#f/' + i + '" data-h="f/' + i + '" title="' + esc(F[i].n) + '">' + esc(F[i].n) + "</a>").join("") +
+          (sorted.length > at + 150 ? "<button type='button' class='more'>Show more</button>" : ""));
+        at += 150;
+        const next = d.querySelector(".more");
+        if (next) next.addEventListener("click", more);
+        mark();
+      };
+      d.addEventListener("toggle", () => {
+        if (d.open && !at) more();
+        const state = UI.pref.get("groups", {});
+        UI.pref.set("groups", { ...state, [name]: d.open });
+      });
+      if (open[name]) { d.open = true; more(); }
+      tree.appendChild(d);
+    }
   }
 
   // ---- code loading and linking --------------------------------------------------------------
@@ -185,13 +263,35 @@ function startKnowledgeBase() {
   const num = (n) => "<span class='tk-n'>" + n + "</span>";
 
   // ---- views ---------------------------------------------------------------------------------
+  // A titled, collapsible part of a page. What the reader shuts or opens is remembered by title.
+  function sec(title, body, opts = {}) {
+    const saved = UI.pref.get("sections", {})[title];
+    const open = saved === undefined ? opts.open !== false : saved;
+    return "<details class='sec' data-sec=\"" + esc(title) + "\"" + (open ? " open" : "") + "><summary><h2>" +
+      esc(title) + "</h2>" + (opts.count ? "<span class='n'>" + opts.count.toLocaleString() + "</span>" : "") +
+      "</summary><div class='sec-body'>" + body + "</div></details>";
+  }
+  const guide = window.createOverlayGuide({ id: gameId, about: K.about });
+  // the integration panel: what overlay.js can honestly say, set out like the rest of the page
+  function integration(result, extra = "", opts) {
+    const body = result.unavailable
+      ? "<div class='note'><b>Integration example unavailable.</b> " + prose(result.unavailable) + "</div>"
+      : "<ul>" + result.notes.map((n) => "<li>" + prose(n) + "</li>").join("") + "</ul>" +
+        result.blocks.map((b) => "<h3>" + esc(b.title) + "</h3><pre data-lang='C++20'>" + HL.code(b.code) + "</pre>").join("");
+    return sec("Using in Overlay Projects", body + extra, opts);
+  }
+  // where else on a function page to look; the excerpts themselves are not repeated
+  function references(f) {
+    const found = [f.m && "Usage in the SDK", f.o && "Overlay usage (behind its spoiler)",
+      f.r && "Worked examples", f.us && "Real usage in the game"].filter(Boolean);
+    return found.length ? "<p><small>Reference code on this page: " + found.join(" · ") + ".</small></p>" : "";
+  }
+  const functionGuide = (f, info) => integration(guide.func(f, info), references(f));
   const link = (i) => '<a href="#f/' + i + '">' + esc(F[i].n) + "</a>";
   function chips(title, list) {
     if (!list || !list.length) return "";
     const body = '<div class="chips mono">' + list.slice(0, 400).map(link).join(" ") + "</div>";
-    return list.length > 30
-      ? "<details><summary>" + title + " (" + list.length + ")</summary>" + body + "</details>"
-      : "<h3>" + title + "</h3>" + body;
+    return sec(title, body, { open: list.length <= 30, count: list.length });
   }
   const docLink = (n) => '<a href="#d/' + encodeURI(n) + '">' + esc(n) + "</a>";
   function mentions(f) {
@@ -201,8 +301,8 @@ function startKnowledgeBase() {
       const t = d.x.toLowerCase();
       return needles.some((n) => t.includes(n));
     });
-    return found.length ? "<h3>Mentioned in</h3><div class='chips'>" +
-      found.map((d) => docLink(d.n)).join(" ") + "</div>" : "";
+    return found.length ? sec("Mentioned in", "<div class='chips'>" +
+      found.map((d) => docLink(d.n)).join(" ") + "</div>") : "";
   }
 
   // ---- library: use cases and examples -------------------------------------------------------
@@ -218,29 +318,30 @@ function startKnowledgeBase() {
   }
   function librarySections(f) {
     let h = "";
-    if (f.u) h += "<h2>Use cases</h2><table>" + f.u.map(([label, text, doc]) =>
+    if (f.u) h += sec("Use cases", "<table>" + f.u.map(([label, text, doc]) =>
       "<tr><th>" + esc(label) + "</th><td>" + prose(text) +
       (doc && K.docs.some((d) => d.n === doc) ? " <small>(" + docLink(doc) + ")</small>" : "") +
-      "</td></tr>").join("") + "</table>";
-    if (f.x) h += "<h2>Call it</h2><pre>" + HL.code(f.x) + "</pre>";
-    else if (f.cw) h += "<h2>Call it</h2><div class='note'>" + prose(f.cw) + "</div>";
+      "</td></tr>").join("") + "</table>");
+    if (f.x) h += sec("Call it", "<pre>" + HL.code(f.x) + "</pre>");
+    else if (f.cw) h += sec("Call it", "<div class='note'>" + prose(f.cw) + "</div>");
     if (f.d) h += "<div id='info'>loading…</div>";
-    if (f.m) h += "<h2>Usage in the SDK</h2><div id='sdkUse'>loading…</div>";
+    h += "<div id='overlay'>" + functionGuide(f) + "</div>";
+    if (f.m) h += sec("Usage in the SDK", "<div id='sdkUse'>loading…</div>");
     if (f.o) h += "<details class='spoiler'><summary>Overlay usage — spoiler, click to show</summary>" +
       "<div id='ovUse'>loading…</div></details>";
-    if (f.r) h += "<h2>Worked examples</h2>" + f.r.map(recipeBlock).join("");
-    if (f.us) h += "<h2>Real usage in the game</h2><div id='sites'>loading…</div>";
+    if (f.r) h += sec("Worked examples", f.r.map(recipeBlock).join(""));
+    if (f.us) h += sec("Real usage in the game", "<div id='sites'>loading…</div>");
     return h;
   }
   // what static analysis says of the function, then where this project's own source uses it
-  function fillInfo(f, at) {
+  function fillInfo(f, at, loaded) {
     const part = (f.p >>> 16).toString(16).padStart(4, "0"), key = f.p.toString(16);
     const here = (id) => location.hash === at ? $(id) : null;
     if (f.d) load("n" + part, K.infoDir).then((c) => {
       const el = here("info"), d = c[key];
       if (!el) return;
       if (!d) { el.textContent = ""; return; }
-      let h = "<h2>How it behaves</h2><table>";
+      let h = "<table>";
       const row = (label, html) => { if (html) h += "<tr><th>" + label + "</th><td>" + html + "</td></tr>"; };
       row("Signature", d.sig && "<code>" + HL.code(d.sig) + "</code>");
       row("Returns", d.ret && prose(d.ret));
@@ -248,22 +349,22 @@ function startKnowledgeBase() {
       row("Callers", d.seen && esc(d.seen));
       row("Writes globals", d.writes && HL.addresses(esc(d.writes)));
       row("Reads globals", d.reads && HL.addresses(esc(d.reads)));
-      h += "</table>";
-      if (d.args) h += "<h3>Arguments</h3><table><tr><th>as declared</th><th>fixed values callers pass</th></tr>" +
+      h = sec("How it behaves", h + "</table><div class='note'>Worked out from the decompiled code, not seen running. " +
+        "Names like <code>param_1</code> are the decompiler's.</div>");
+      if (d.args) h += sec("Arguments", "<table><tr><th>as declared</th><th>fixed values callers pass</th></tr>" +
         d.args.map(([a, v]) => "<tr><td class='mono'>" + HL.code(a) + "</td><td class='mono'>" +
-          (v ? HL.code(v) : "—") + "</td></tr>").join("") + "</table>";
-      if (d.thunk) h += "<h3>Call skeleton</h3><div class='note'>This takes values in registers. " +
+          (v ? HL.code(v) : "—") + "</td></tr>").join("") + "</table>");
+      if (d.thunk) h += sec("Call skeleton", "<div class='note'>This takes values in registers. " +
         "The skeleton compiles as x86 C++; it has never been run and what each register means is not checked.</div>" +
-        "<pre>" + HL.code(d.thunk) + "</pre>";
-      h += "<div class='note'>Worked out from the decompiled code, not seen running. Names like " +
-        "<code>param_1</code> are the decompiler's.</div>";
+        "<pre>" + HL.code(d.thunk) + "</pre>");
       el.innerHTML = h;
+      loaded(d);
     });
     const excerpts = (list) => list.map(([where, text]) =>
       "<p class='mono'>" + esc(where) + "</p><pre>" + HL.code(text) + "</pre>").join("");
     if (f.m) load("s" + part, K.infoDir).then((c) => {
       const el = here("sdkUse");
-      if (el) el.innerHTML = c[key] ? excerpts(c[key]) : "";
+      if (el) el.innerHTML = c[key] ? excerpts(c[key]) : "<p>No excerpt available.</p>";
     });
     if (f.o) load("o" + part, K.overlayDir).then((c) => {
       const el = here("ovUse");
@@ -273,7 +374,8 @@ function startKnowledgeBase() {
   function fillSites(f, at) {
     fetchCode(f.p ? "u" : "w", f.p || f.c).then((u) => {
       const el = $("sites");
-      if (!el || location.hash !== at || !u.by) return;
+      if (!el || location.hash !== at) return;
+      if (!u.by) { el.textContent = "No caller lines available."; return; }
       let h = "";
       if (u["in"].length) h += "<p>How this function calls labelled ones:</p><pre>" +
         u["in"].map(([c, s]) => HL.code("// " + F[c].n) + "\n" + HL.code(s)).join("\n") + "</pre>";
@@ -343,41 +445,58 @@ function startKnowledgeBase() {
   function viewFunction(i) {
     const f = F[i];
     if (!f) return "<p>No such function.</p>";
-    let h = "<h1>" + esc(f.n) + "</h1><div class='facts'>";
+    let h = "<div class='fn-head'><h1>" + esc(f.n) + "</h1><div class='facts'>";
     if (f.p) h += "<span>PC <b class='mono'>" + addr(f.p, 6) + "</b></span>";
     if (f.c) h += "<span>console <b class='mono'>" + addr(f.c, 8) + "</b></span>";
     if (f.z) h += "<span>size <b>" + f.z + "</b></span>";
-    if (f.tc) h += "<div class='note'>The prototype below is CoD4's console one for the function this was matched to.</div>";
+    if (f.g && !unnamed(f.n)) h += "<span>category <b>" + esc(f.g) + "</b></span>";
     if (f.q) h += "<span class='tag " + f.q + "' title='" + esc(K.match || "How sure the PC/console pairing is") + "'>" +
       f.q + " match · " + esc(f.v) + "</span>";
-    h += "</div>";
+    if (f.tc) h += "<div class='note'>The prototype below is CoD4's console one for the function this was matched to.</div>";
+    h += "</div><div class='actions'><button type='button' data-copy='name'>Copy name</button>" +
+      (f.p || f.c ? "<button type='button' data-copy='address'>Copy address</button>" : "") +
+      "<button type='button' data-copy='signature'" + (f.t ? "" : " hidden") + ">Copy signature</button>" +
+      "<button type='button' data-copy='link'>Copy page link</button></div></div>";
     if (f.own) h += "<div class='note'>The SDK's own PC analysis gave it the same name.</div>";
     if (f.a) h += "<div class='facts'><span>also called <b class='mono'>" +
       f.a.map(esc).join(", ") + "</b></span></div>";
-    if (f.t) h += "<pre>" + HL.code(f.t) + "</pre>" +
-      (f.p && !f.tc ? "<div class='note'>Prototype from the console build. The PC build can pass " +
-        "arguments differently: go by “Call it” below.</div>" : "");
-    if (f.q === "low") h += "<div class='note'>Weak match: the console name “" + esc(f.cn) +
+    if (f.q === "low") h += "<div class='note warn'>Weak match: the console name “" + esc(f.cn) +
       "” may be wrong.</div>";
     if (f.note) h += "<div class='note'>Checked: " + esc(f.note) + ".</div>";
-    if (!f.p) h += "<div class='note'>No PC counterpart found. It may be inlined there.</div>";
+    if (!f.p) h += "<div class='note warn'>No PC counterpart found. It may be inlined there.</div>";
+    if (f.t) h += sec("Prototype", "<pre>" + HL.code(f.t) + "</pre>" +
+      (f.p && !f.tc ? "<div class='note'>Prototype from the console build. The PC build can pass " +
+        "arguments differently: go by “Call it” below.</div>" : ""));
     h += librarySections(f);
     h += "<div class='cols'>";
-    if (f.h & 1) h += "<div><h2>PC · Ghidra</h2><pre id='pcCode'>loading…</pre></div>";
-    if (f.h & 4) h += "<div><h2>Console · Hex-Rays</h2><pre id='conCode'>loading…</pre></div>";
+    if (f.h & 1) h += sec("PC · Ghidra", "<pre id='pcCode'>loading…</pre>");
+    if (f.h & 4) h += sec("Console · Hex-Rays", "<pre id='conCode'>loading…</pre>");
     h += "</div>";
-    if (f.h & 2) h += "<details id='asm'><summary>PC disassembly</summary><pre></pre></details>";
+    if (f.h & 2) h += "<details class='sec' id='asm'><summary><h2>PC disassembly</h2></summary>" +
+      "<div class='sec-body'><pre data-lang='x86 asm'></pre></div></details>";
     h += chips("Called by (PC)", callers.get(i)) + chips("Calls (PC)", f.k);
     if (!f.p) h += chips("Called by (console)", conCallers.get(i)) + chips("Calls (console)", f.ck);
-    if (f.s && f.s.length) h += "<h3>Strings</h3><pre>" +
-      f.s.map((s) => "<span class='tk-s'>" + esc(JSON.stringify(s)) + "</span>").join("\n") + "</pre>";
+    if (f.s && f.s.length) h += sec("Strings", "<pre data-lang='strings'>" +
+      f.s.map((s) => "<span class='tk-s'>" + esc(JSON.stringify(s)) + "</span>").join("\n") + "</pre>",
+      { count: f.s.length });
     return h + mentions(f);
   }
   function fillFunction(i) {
     const f = F[i];
     const at = location.hash;
+    let info;
+    current = { name: f.n, address: f.p ? hex(f.p, 6) : f.c ? hex(f.c, 8) : "", signature: f.t || "" };
+    inspectFunction(i);
     if (f.us) fillSites(f, at);
-    if (f.p) fillInfo(f, at);
+    if (f.p) fillInfo(f, at, (d) => {
+      info = d;
+      $("overlay").innerHTML = functionGuide(f, d);
+      if (!current.signature && d.sig) {
+        current.signature = d.sig;
+        $("view").querySelector("[data-copy=signature]").hidden = false;
+      }
+      inspectFunction(i, info);
+    });
     const put = (id) => (text) => {
       const el = $(id);
       if (el && location.hash === at) el.innerHTML = HL.code(text);
@@ -387,6 +506,91 @@ function startKnowledgeBase() {
     if (f.h & 2) $("asm").addEventListener("toggle", () => {
       fetchCode("a", f.p).then((t) => { $("asm").querySelector("pre").innerHTML = HL.code(t, "asm"); });
     }, { once: true });
+  }
+
+  // ---- inspector, breadcrumbs, status --------------------------------------------------------
+  // what the copy buttons on a function page hand out
+  let current = {};
+  const facts = (rows) => {
+    const body = rows.filter(([, v]) => v).map(([k, v]) => "<dt>" + k + "</dt><dd>" + v + "</dd>").join("");
+    return body ? "<dl>" + body + "</dl>" : "";
+  };
+  const linkList = (list) => !list || !list.length ? "" : "<ul class='mono'>" +
+    list.slice(0, 25).map((i) => "<li>" + link(i) + "</li>").join("") + "</ul>" +
+    (list.length > 25 ? "<div class='more'>and " + (list.length - 25).toLocaleString() + " more on the page</div>" : "");
+  function inspect(groups) {
+    const saved = UI.pref.get("sections", {});
+    $("inspector").innerHTML = [...groups, ["On this page", "<ul class='outline'></ul>"]]
+      .filter(([, body]) => body).map(([title, body]) =>
+        "<details data-sec=\"ins:" + esc(title) + "\"" + (saved["ins:" + title] === false ? "" : " open") +
+        "><summary>" + esc(title) + "</summary><div class='body'>" + body + "</div></details>").join("");
+    outline();
+  }
+  const headings = () => [...$("view").querySelectorAll("h2, details.spoiler > summary")];
+  function outline() {
+    const list = $("inspector").querySelector(".outline");
+    if (!list) return;
+    const found = headings();
+    list.innerHTML = found.map((h, n) => "<li><button type='button' data-n='" + n + "'>" +
+      esc(h.tagName === "SUMMARY" ? "Overlay usage (spoiler)" : h.textContent) + "</button></li>").join("");
+    list.closest("details").hidden = !found.length;
+  }
+  function inspectFunction(i, d = {}) {
+    const f = F[i];
+    inspect([
+      ["Function", facts([
+        ["PC address", f.p && "<span class='mono'>" + addr(f.p, 6) + "</span>"],
+        ["Console address", f.c && "<span class='mono'>" + addr(f.c, 8) + "</span>"],
+        ["Size", f.z && String(f.z)],
+        ["Category", f.g && !unnamed(f.n) && esc(f.g)],
+        ["Also called", f.a && "<span class='mono'>" + f.a.map(esc).join(", ") + "</span>"],
+      ])],
+      ["Confidence", facts([
+        ["Match", f.q && "<span class='" + f.q + "'>" + esc(f.q) + "</span> · " + esc(f.v)],
+        ["Console name", f.cn && "<span class='mono'>" + esc(f.cn) + "</span>"],
+        ["Checked", f.note && esc(f.note)],
+        ["Own analysis", f.own && "Gave it the same name"],
+      ])],
+      ["Signature", facts([
+        ["Decompiled", d.sig && "<code>" + HL.code(d.sig) + "</code>"],
+        ["Console prototype", f.t && "<code>" + HL.code(f.t) + "</code>"],
+        ["Returns", d.ret && prose(d.ret)],
+        ["Calling convention and registers", d.how && prose(d.how)],
+      ])],
+      ["Parameters", d.args && "<ul class='mono'>" +
+        d.args.map(([a]) => "<li>" + HL.code(a) + "</li>").join("") + "</ul>"],
+      ["Called by", linkList(callers.get(i) || (f.p ? null : conCallers.get(i)))],
+      ["Calls", linkList(f.p ? f.k : f.ck)],
+    ]);
+  }
+  const kindLabel = Object.fromEntries(KINDS);
+  // the trail above the page, the status bar and the tab's title
+  function locate(type, rest) {
+    const trail = [["#", gameName]];
+    let here = "";
+    const f = type === "f" && F[+rest[0]];
+    if (f) {
+      const anonymous = unnamed(f.n);
+      trail.push(f.lib ? ["#l", "Library"] : [null, anonymous ? kindLabel.u : kindLabel.f]);
+      if (f.g && !anonymous) trail.push([null, f.g]);
+      here = f.n;
+    } else if (type === "s") { trail.push([null, kindLabel.s]); here = rest[0]; }
+    else if (type === "e") { trail.push([null, kindLabel.e]); here = rest[0]; }
+    else if (type === "g") { trail.push([null, kindLabel.g]); here = (K.globals[+rest[0]] || {}).n; }
+    else if (type === "t") here = kindLabel.t;
+    else if (type === "l") here = "Function library";
+    else if (type === "r") { trail.push(["#l", "Library"]); here = (K.recipes[+rest[0]] || {}).t; }
+    else if (type === "d") { trail.push([null, kindLabel.d]); here = rest.join("/"); }
+    else if (type === "x") { trail.push([null, kindLabel.x]); here = rest.join("/"); }
+    else here = "Home";
+    here = here || "Not found";
+    $("crumbs").innerHTML = trail.map(([href, text]) => (href ? "<a href='" + href + "'>" + esc(text) + "</a>"
+      : "<span>" + esc(text) + "</span>") + "<span aria-hidden='true'>›</span>").join("") +
+      "<span class='here' aria-current='page'>" + esc(here) + "</span><span class='spacer'></span>" +
+      ($("view").querySelector("details.sec") ? "<button type='button' data-all='1'>Expand all</button>" +
+        "<button type='button' data-all=''>Collapse all</button>" : "");
+    $("st-page").textContent = here;
+    document.title = here + " — " + gameName;
   }
 
   const typeCell = (t) => HL.code(t.replace(/\$[0-9A-F]{32}/g, "(unnamed)"));
@@ -407,6 +611,7 @@ function startKnowledgeBase() {
       new RegExp("\\b" + s.n + "\\b").test(r.code));
     if (cooked.length) h += "<p>Used in the examples: " + cooked.map(([r, n]) =>
       "<a href='#r/" + n + "'>" + esc(r.t) + "</a>").join(", ") + "</p>";
+    h += "<div id='overlay'>" + integration(guide.struct(s), "", { open: false }) + "</div>";
     h += "<div class='tools'><input id='mf' placeholder='filter members or offset'>" +
       (pc ? "<select id='ms'><option value=''>every status</option><option value='V'>verified</option>" +
         "<option value='VP'>verified + probable</option></select>" : "") + "</div>";
@@ -455,7 +660,8 @@ function startKnowledgeBase() {
   const KNOWN = { L: ["V", "in game"], C: ["P", "from code"], M: ["H", "matched"], T: ["V", "field table"] };
   function viewLayout(s) {
     return "<h1>" + esc(s.n) + "</h1>" + (s.z ? "<div class='facts'><span>size <b>" + hex(s.z) + "</b></span></div>" : "") +
-      "<div class='note'>Only the members found so far.</div><table><thead><tr><th>offset</th><th>member</th>" +
+      "<div class='note'>Only the members found so far.</div>" +
+      "<div id='overlay'>" + integration(guide.struct(s), "", { open: false }) + "</div><table><thead><tr><th>offset</th><th>member</th>" +
       "<th>note</th><th>known</th></tr></thead><tbody>" + s.m.map(([n, note, off, grade]) => {
         const [cls, text] = KNOWN[grade] || ["U", "?"];
         return "<tr><td class='mono'>" + num(hex(off)) + "</td><td class='mono'>" + esc(n) + "</td><td>" +
@@ -482,7 +688,7 @@ function startKnowledgeBase() {
     const needle = g.p ? hex(g.p, 6).toLowerCase() : g.n.toLowerCase();
     const found = K.docs.filter((d) => d.x.toLowerCase().includes(needle));
     if (found.length) h += "<h3>Mentioned in</h3>" + found.map((d) => docLink(d.n)).join(" ");
-    return h;
+    return h + "<div id='overlay'>" + integration(guide.global(g)) + "</div>";
   }
 
   function viewTables(wanted) {
@@ -526,7 +732,8 @@ function startKnowledgeBase() {
         const block = [];
         for (i++; i < lines.length && !lines[i].startsWith("```"); i++) block.push(lines[i]);
         i++;
-        h += "<pre>" + HL.code(block.join("\n"), lang, true) + "</pre>";
+        h += "<pre data-lang='" + (lang === "cpp" ? "C++" : "text") + "'>" +
+          HL.code(block.join("\n"), lang, true) + "</pre>";
       } else if ((m = l.match(/^(#{1,4}) (.*)/))) {
         h += "<h" + m[1].length + ">" + inline(m[2]) + "</h" + m[1].length + ">";
         i++;
@@ -593,10 +800,26 @@ function startKnowledgeBase() {
         esc((d.x.match(/^# (.*)/m) || [, ""])[1]) + "</li>").join("") + "</ul>";
   }
 
+  // what the inspector says of a page that is not a function
+  function inspectPage(type, rest) {
+    const s = type === "s" && structByName.get(rest[0]);
+    const e = type === "e" && enumByName.get(rest[0]);
+    const g = type === "g" && K.globals[+rest[0]];
+    if (s) inspect([["Structure", facts([["Size", s.z && hex(s.z)], ["PC size", s.pz && hex(s.pz)],
+      ["Members", s.m.length.toLocaleString()]])]]);
+    else if (e) inspect([["Enum", facts([["Values", e.m.length.toLocaleString()]])]]);
+    else if (g) inspect([["Global", facts([
+      ["PC address", g.p && "<span class='mono'>" + addr(g.p, 6) + "</span>"],
+      ["Console address", g.c && "<span class='mono'>" + addr(g.c, 8) + "</span>"],
+      ["Source", esc(g.src)]])]]);
+    else inspect([]);
+  }
+
   function route() {
     const [type, ...rest] = decodeURI(location.hash.slice(1)).split("/");
     const view = $("view");
     view.scrollTop = 0;
+    current = {};
     if (type === "f") {
       view.innerHTML = viewFunction(+rest[0]);
       if (F[+rest[0]]) fillFunction(+rest[0]);
@@ -619,9 +842,12 @@ function startKnowledgeBase() {
       view.innerHTML = d ? markdown(d.x) : "<p>No such document.</p>";
     } else if (type === "x") {
       const s = K.sources.find((x) => x.n === rest.join("/"));
-      view.innerHTML = s ? "<h1>" + esc(s.n) + "</h1><pre>" + HL.code(s.x, s.n.endsWith(".py") ? "py" : "cpp", true) + "</pre>"
+      view.innerHTML = s ? "<h1>" + esc(s.n) + "</h1><pre data-lang='" +
+        (s.n.endsWith(".py") ? "Python" : "C++") + "'>" + HL.code(s.x, s.n.endsWith(".py") ? "py" : "cpp", true) + "</pre>"
         : "<p>No such file.</p>";
     } else view.innerHTML = home();
+    if (!(type === "f" && F[+rest[0]])) inspectPage(type, rest);
+    locate(type, rest);
     mark();
   }
 
@@ -638,24 +864,107 @@ function startKnowledgeBase() {
     renderList();
   });
   let timer;
+  const searchNow = () => { clearTimeout(timer); renderList(); };
   $("q").addEventListener("input", () => {
+    // the results are in the navigation panel, so bring it out
+    if ($("q").value && document.documentElement.classList.contains("hide-sidebar")) UI.toggle("sidebar", true);
     clearTimeout(timer);
     timer = setTimeout(renderList, 150);
   });
   $("q").addEventListener("keydown", (e) => {
-    if (e.key !== "Enter") return;
-    clearTimeout(timer);
-    renderList();
-    const to = direct($("q").value) || (shown[0] && shown[0].hash);
-    if (to) location.hash = to;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      move(e.key === "ArrowDown" ? 1 : -1);
+    } else if (e.key === "Escape" && $("q").value) {
+      e.preventDefault();
+      e.stopPropagation();
+      $("q").value = "";
+      searchNow();
+    } else if (e.key === "Enter") {
+      const picked = cursor >= 0 && shown[cursor];
+      if (!picked) searchNow();
+      const to = picked ? picked.hash : direct($("q").value) || (shown[0] && shown[0].hash);
+      if (to) { location.hash = to; UI.closeDrawers(); }
+    }
+  });
+  $("q-clear").addEventListener("click", () => {
+    $("q").value = "";
+    searchNow();
+    $("q").focus();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && !/INPUT|SELECT/.test(document.activeElement.tagName)) {
+    if (e.key === "/" && !UI.paletteOpen() && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) {
       e.preventDefault();
       $("q").select();
     }
   });
+  $("sidebar").addEventListener("click", (e) => { if (e.target.closest("a")) UI.closeDrawers(); });
+
+  // shutting and opening sections is remembered, by their titles
+  const remember = (title, open) => UI.pref.set("sections", { ...UI.pref.get("sections", {}), [title]: open });
+  for (const id of ["view", "inspector"]) {
+    $(id).addEventListener("click", (e) => {
+      const summary = e.target.closest("summary");
+      const d = summary && summary.parentElement;
+      if (d && d.dataset.sec) remember(d.dataset.sec, !d.open);
+    });
+  }
+  $("view").addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-copy]");
+    if (!button) return;
+    const what = button.dataset.copy;
+    const page = location.href.split(/[?#]/)[0] + "?game=" + encodeURIComponent(gameId) + location.hash;
+    UI.copy(what === "link" ? page : current[what], what === "link" ? "page link" : what);
+  });
+  $("crumbs").addEventListener("click", (e) => {
+    const all = e.target.dataset.all;
+    if (all === undefined) return;
+    for (const d of $("view").querySelectorAll("details.sec")) d.open = !!all;
+  });
+  $("inspector").addEventListener("click", (e) => {
+    const n = e.target.dataset.n;
+    const h = n !== undefined && headings()[+n];
+    if (!h) return;
+    const d = h.closest("details");
+    if (d && !d.classList.contains("spoiler")) d.open = true;
+    UI.closeDrawers();
+    h.scrollIntoView({ block: "start" });
+  });
+  // sections that load later join the outline
+  let pending = false;
+  new MutationObserver(() => {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(() => { pending = false; outline(); });
+  }).observe($("view"), { childList: true, subtree: true });
+
+  // ---- command palette -----------------------------------------------------------------------
+  UI.setPaletteSource((q, shell) => {
+    const go = (hash) => () => { location.hash = hash; };
+    const commands = [
+      ...shell,
+      { title: "Go home", sub: "", run: go("") },
+      { title: "Open function library", sub: "", run: go("l") },
+      ...(K.scripts.length ? [{ title: "Open script tables", sub: "", run: go("t/") }] : []),
+      ...[...$("game").options].filter((o) => o.value !== gameId).map((o) => ({
+        title: "Switch game: " + o.text, sub: "",
+        run: () => { $("game").value = o.value; $("game").dispatchEvent(new Event("change")); },
+      })),
+      { title: "Search functions and everything else", sub: "/", run: () => { UI.toggle("sidebar", true); $("q").select(); } },
+    ];
+    if (!q) return commands;
+    const words = q.toLowerCase().split(/\s+/);
+    const to = direct(q);
+    return [
+      ...(to ? [{ title: "Go to " + titleOf(to), sub: "address", run: go(to) }] : []),
+      ...commands.filter((c) => words.every((w) => c.title.toLowerCase().includes(w))),
+      ...search(q, "all").slice(0, 40).map((it) => ({ title: it.title, sub: it.sub, run: go(it.hash) })),
+    ];
+  });
+
   window.addEventListener("hashchange", route);
+  $("st-game").textContent = gameName;
+  $("st-data").textContent = F.length.toLocaleString() + " functions · built " + K.generated;
   renderList();
   route();
 }
